@@ -363,6 +363,13 @@ class TestDiskKnowledgeStore:
         assert await store.read("/test.txt") == "hello"
         assert (tmp_path / "test.txt").read_text() == "hello"
 
+    async def test_read_preserves_crlf_and_cr_line_endings(self, tmp_path: Path) -> None:
+        store = DiskKnowledgeStore(str(tmp_path))
+        text = "first\r\nsecond\rthird\n"
+        await store.write("/notes.txt", text)
+        assert await store.read("/notes.txt") == text
+        assert await store.read("/notes.txt") == await store.read_range("/notes.txt", 0)
+
     async def test_persists_across_reopens(self, tmp_path: Path) -> None:
         store1 = DiskKnowledgeStore(str(tmp_path))
         await store1.write("/hello.txt", "world")

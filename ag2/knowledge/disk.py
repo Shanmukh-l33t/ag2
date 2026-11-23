@@ -162,7 +162,7 @@ class DiskKnowledgeStore:
         target = self._resolve(path)
         if not target.is_file():
             return None
-        return target.read_text(encoding="utf-8")
+        return target.read_bytes().decode("utf-8")
 
     async def write(self, path: str, content: str) -> None:
         target = self._resolve(path)
