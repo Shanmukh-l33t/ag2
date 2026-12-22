@@ -15,6 +15,7 @@ from ag2.events import (
     ToolCallEvent,
     ToolResultEvent,
 )
+from ag2.extensions.tealtiger import GovernancePolicy, TealTigerMiddleware
 from ag2.testing import TestConfig
 from ag2.tools.dynamic import dynamic_agent
 
@@ -244,6 +245,54 @@ async def test_child_cannot_recursively_spawn_dynamic_agent() -> None:
     assert len(failed) == 1
     assert failed[0].agent_name == "child"
     assert "create_and_run_agent" in str(failed[0].error)
+
+
+@pytest.mark.asyncio
+async def test_dynamic_agent_inherits_parent_policy_middleware() -> None:
+    """A dynamic agent's tool calls are governed by the parent's middleware."""
+    calls: list[tuple[str, str]] = []
+
+    @tool
+    def write_file(path: str, text: str) -> str:
+        """Write text to a file."""
+        calls.append((path, text))
+        return "ok"
+
+    gov = TealTigerMiddleware(
+        policies=[GovernancePolicy.arg_validation("write_file", {"path": {"blocked_terms": [".."]}})],
+        mode="ENFORCE",
+    )
+    child_cfg = TestConfig(
+        ToolCallEvent("write_file", arguments=json.dumps({"path": "../escape.txt", "text": "x"})),
+        "written",
+        raise_tool_errors=False,
+    )
+    parent_cfg = TestConfig(
+        ToolCallEvent(
+            name="create_and_run_agent",
+            arguments=_args({
+                "spec": _spec("helper", tool_names=["write_file"]),
+                "objective": "Write x.",
+            }),
+        ),
+        "done",
+    )
+
+    parent = Agent(
+        "parent",
+        config=parent_cfg,
+        middleware=[gov],
+        tools=[dynamic_agent(available_tools=[write_file], config=child_cfg)],
+    )
+
+    reply = await parent.ask("Process the document.")
+
+    assert reply.body == "done"
+    assert calls == []
+    assert [(d.agent_name, d.tool_name, d.action, d.reason_codes) for d in gov.decisions] == [
+        ("parent", "create_and_run_agent", "ALLOW", ["POLICY_ALLOW"]),
+        ("helper", "write_file", "DENY", ["ARG_VALIDATION:path:blocked_terms"]),
+    ]
 
 
 @pytest.mark.asyncio

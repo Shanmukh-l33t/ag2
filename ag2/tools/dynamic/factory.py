@@ -39,7 +39,9 @@ def dynamic_agent(
     a subset of tool names from ``available_tools``, optional response
     schema) and the framework instantiates an ephemeral :class:`Agent`,
     runs the objective via :func:`run_task` (fresh stream, shallow-copied
-    deps, copied vars), and returns the reply string.
+    deps, copied vars), and returns the reply string. The dynamic agent
+    inherits the parent agent's middleware, so agent-level policy
+    middleware also governs its tool calls.
 
     The pool's names + descriptions are appended to the returned tool's
     ``description`` so the parent LLM learns them from the tool schema and
