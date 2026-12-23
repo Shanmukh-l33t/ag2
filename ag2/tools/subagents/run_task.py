@@ -5,15 +5,18 @@
 import asyncio
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from ag2.annotations import Context
-from ag2.events import Usage
+from ag2.events import BaseEvent, ToolCallEvent, Usage
 from ag2.exceptions import HumanInputError
+from ag2.middleware import BaseMiddleware, Middleware, ToolExecution, ToolResultType
+from ag2.middleware.base import MiddlewareFactory
 from ag2.scopes import derive_child_variables
 from ag2.stream import MemoryStream, Stream
-from ag2.utils import CONFIGURED_DEPENDENCIES_CONTEXT_KEY
+from ag2.utils import AGENT_CONTEXT_DEPENDENCY_KEY, CONFIGURED_DEPENDENCIES_CONTEXT_KEY
 
 from ._forwarding import PARENT_CANCELLED, DelegationRegistry, Forwarder
 
@@ -32,6 +35,31 @@ class TaskResult:
     """Cumulative stream snapshot for inspection, never an additive record."""
     error: Exception | None = None
     cancelled: bool = False
+
+
+class _ParentToolMiddleware(BaseMiddleware):
+    """Apply a parent agent's tool-execution middleware inside a delegated worker."""
+
+    def __init__(
+        self,
+        event: BaseEvent,
+        context: Context,
+        *,
+        factories: Collection[MiddlewareFactory],
+    ) -> None:
+        super().__init__(event, context)
+        self._instances = [factory(event, context) for factory in factories]
+
+    async def on_tool_execution(
+        self,
+        call_next: ToolExecution,
+        event: ToolCallEvent,
+        context: Context,
+    ) -> ToolResultType:
+        chain = call_next
+        for instance in reversed(self._instances):
+            chain = partial(instance.on_tool_execution, chain)
+        return await chain(event, context)
 
 
 def _inherited_dependencies(parent: Mapping[Any, Any], worker_keys: Collection[Any]) -> dict[Any, Any]:
@@ -80,12 +108,18 @@ async def run_task(
     registry.register(forwarder)
     dependencies = _inherited_dependencies(parent_context.dependencies, agent.dependencies.keys())
     dependencies[Forwarder] = forwarder
+    parent = parent_context.dependencies.get(AGENT_CONTEXT_DEPENDENCY_KEY)
+    parent_middleware = getattr(parent, "_middleware", ())
+    # Forward only tool hooks so observational middleware (e.g. telemetry)
+    # does not wrap the worker's model and usage lifecycle.
+    middleware = (Middleware(_ParentToolMiddleware, factories=parent_middleware),) if parent_middleware else ()
     try:
         reply = await agent.ask(
             prompt,
             stream=task_stream,
             dependencies=dependencies,
             variables=derive_child_variables(parent_context.variables),
+            middleware=middleware,
         )
     except asyncio.CancelledError as exc:
         await forwarder.reject(exc)
