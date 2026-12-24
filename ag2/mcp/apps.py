@@ -141,6 +141,13 @@ class MCPApp:
     Turn it off for a runtime that builds the method name at run time, or
     imports the SDK under a specifier that does not name the package: the body
     is then served byte-for-byte as given.
+
+    ``view_tools`` opts the document into tools defined inside the view:
+    ``ui/initialize`` advertises ``appCapabilities.tools`` and the runtime
+    defines ``ag2ui.registerTool``. Registrations live only in this view, are
+    frozen at ``DOMContentLoaded`` before ``ui/notifications/initialized`` is
+    sent and queued ``tools/list`` / ``tools/call`` requests are answered, and
+    are never published on the Python MCP server or to the model.
     """
 
     __slots__ = (
@@ -151,6 +158,7 @@ class MCPApp:
         "_description",
         "_listed",
         "_inject_runtime",
+        "_view_tools",
         "_sandbox",
         "_meta",
         "_tools",
@@ -168,6 +176,7 @@ class MCPApp:
         description: AppText | None = None,
         listed: bool = False,
         inject_runtime: bool | Variable = True,
+        view_tools: bool = False,
         sandbox: AppSandbox | None = None,
         csp: ResourceCsp | Variable | None = None,
         permissions: ResourcePermissions | Variable | None = None,
@@ -188,6 +197,7 @@ class MCPApp:
         description: AppText | None = None,
         listed: bool = False,
         inject_runtime: bool | Variable = True,
+        view_tools: bool = False,
         sandbox: AppSandbox | None = None,
         csp: ResourceCsp | Variable | None = None,
         permissions: ResourcePermissions | Variable | None = None,
@@ -208,6 +218,7 @@ class MCPApp:
         description: AppText | None = None,
         listed: bool = False,
         inject_runtime: bool | Variable = True,
+        view_tools: bool = False,
         sandbox: AppSandbox | None = None,
         csp: ResourceCsp | Variable | None = None,
         permissions: ResourcePermissions | Variable | None = None,
@@ -228,6 +239,7 @@ class MCPApp:
         description: AppText | None = None,
         listed: bool = False,
         inject_runtime: bool | Variable = True,
+        view_tools: bool = False,
         sandbox: AppSandbox | None = None,
         csp: ResourceCsp | Variable | None = None,
         permissions: ResourcePermissions | Variable | None = None,
@@ -247,6 +259,7 @@ class MCPApp:
         description: AppText | None = None,
         listed: bool = False,
         inject_runtime: bool | Variable = True,
+        view_tools: bool = False,
         sandbox: AppSandbox | None = None,
         csp: ResourceCsp | Variable | None = None,
         permissions: ResourcePermissions | Variable | None = None,
@@ -264,6 +277,7 @@ class MCPApp:
         self._description = description
         self._listed = listed
         self._inject_runtime = inject_runtime
+        self._view_tools = view_tools
         self._sandbox = sandbox or AppSandbox(csp=csp, permissions=permissions, domain=domain)
         self._meta = _document_meta(
             csp=self._sandbox.csp,
@@ -338,8 +352,9 @@ class MCPApp:
         button on a document without this is silently dead. The script performs
         that exchange and defines a global ``ag2ui`` exposing the View-side
         surface: ``callTool``, ``sendMessage``, ``openLink``, ``readResource``,
-        ``updateContext``, ``log``, ``requestDisplayMode``, ``downloadFile`` and
-        ``sampling``; the ``onToolInput`` / ``onToolInputPartial`` /
+        ``updateContext``, ``log``, ``requestDisplayMode``, ``downloadFile``,
+        ``sampling`` and (when ``view_tools=True``) ``registerTool``; the
+        ``onToolInput`` / ``onToolInputPartial`` /
         ``onToolResult`` / ``onHostContextChanged`` / ``onCancelled``
         subscriptions; the negotiated
         ``ag2ui.host.capabilities`` and ``ag2ui.host.context``; an ``ag2ui.ready``
@@ -358,7 +373,7 @@ class MCPApp:
         return self._script_for(self._title)
 
     def _script_for(self, title: AppText | None) -> str:
-        return _runtime_script(_app_info(title, self._name, self._uri))
+        return _runtime_script(_app_info(title, self._name, self._uri), view_tools=self._view_tools)
 
     @overload
     def tool(
@@ -634,7 +649,7 @@ def _js(value: object) -> str:
     return json.dumps(value).replace("</", "<\\/")
 
 
-def _runtime_script(app_info: dict[str, str]) -> str:
+def _runtime_script(app_info: dict[str, str], *, view_tools: bool = False) -> str:
     """The document runtime, specialised with the app's ``appInfo`` for the handshake.
 
     Written to the constraints the specification's own CSP imposes: inline
@@ -646,9 +661,14 @@ def _runtime_script(app_info: dict[str, str]) -> str:
     filtered on ``event.source`` instead, and anything that is not JSON-RPC is
     ignored.
     """
+    capabilities: dict[str, Any] = {"availableDisplayModes": ["inline", "fullscreen", "pip"]}
+    if view_tools:
+        capabilities["tools"] = {}
     return (
         _RUNTIME_TEMPLATE
         .replace("__AG2_APP_INFO__", _js(app_info))
+        .replace("__AG2_APP_CAPABILITIES__", _js(capabilities))
+        .replace("__AG2_VIEW_TOOLS__", "true" if view_tools else "false")
         .replace("__AG2_TOOL_KEY__", _js(TOOL_META_KEY))
         .replace("__AG2_PROTOCOL_VERSION__", _js(APP_PROTOCOL_VERSION))
     )
@@ -677,6 +697,12 @@ _RUNTIME_TEMPLATE = """<script>
   ready.catch(function () {});
   var host = { protocolVersion: null, info: null, capabilities: {}, context: {} };
   var negotiated = false;
+  var VIEW_TOOLS = __AG2_VIEW_TOOLS__;
+  var tools = {};
+  var toolOrder = [];
+  var toolsFrozen = false;
+  var queuedToolRequests = [];
+  var initializedSent = false;
 
   function post(message) { window.parent.postMessage(message, "*"); }
 
@@ -745,7 +771,188 @@ _RUNTIME_TEMPLATE = """<script>
     if (method === "ui/notifications/tool-cancelled") { emit(subscribers.cancelled, params); return; }
   }
 
+  function announceInitialized() {
+    if (initializedSent || !negotiated) { return; }
+    if (VIEW_TOOLS && !toolsFrozen) { return; }
+    initializedSent = true;
+    notify("ui/notifications/initialized", {});
+  }
+
+  function matchesType(type, value) {
+    if (type === "integer") { return typeof value === "number" && Math.floor(value) === value; }
+    if (type === "number") { return typeof value === "number"; }
+    if (type === "string") { return typeof value === "string"; }
+    if (type === "boolean") { return typeof value === "boolean"; }
+    if (type === "array") { return Array.isArray(value); }
+    if (type === "object") { return typeof value === "object" && value !== null && !Array.isArray(value); }
+    if (type === "null") { return value === null; }
+    return true;
+  }
+
+  // shortcut: pattern and combinators are not validated, extend when a view tool needs them.
+  function validAgainst(schema, value) {
+    if (!schema || typeof schema !== "object") { return true; }
+    if (schema.type !== undefined) {
+      var types = Array.isArray(schema.type) ? schema.type : [schema.type];
+      var matched = false;
+      var i;
+      for (i = 0; i < types.length; i++) { if (matchesType(types[i], value)) { matched = true; } }
+      if (!matched) { return false; }
+    }
+    if (schema.enum !== undefined) {
+      var found = false;
+      var j;
+      for (j = 0; j < schema.enum.length; j++) { if (schema.enum[j] === value) { found = true; } }
+      if (!found) { return false; }
+    }
+    if (typeof value === "number") {
+      if (schema.minimum !== undefined && value < schema.minimum) { return false; }
+      if (schema.maximum !== undefined && value > schema.maximum) { return false; }
+    }
+    if (typeof value === "string") {
+      if (schema.minLength !== undefined && value.length < schema.minLength) { return false; }
+      if (schema.maxLength !== undefined && value.length > schema.maxLength) { return false; }
+    }
+    if (Array.isArray(value) && schema.items && typeof schema.items === "object") {
+      var k;
+      for (k = 0; k < value.length; k++) { if (!validAgainst(schema.items, value[k])) { return false; } }
+    }
+    if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+      var keys = schema.properties && typeof schema.properties === "object" ? schema.properties : {};
+      var n;
+      if (schema.required !== undefined) {
+        for (n = 0; n < schema.required.length; n++) {
+          if (!Object.prototype.hasOwnProperty.call(value, schema.required[n])) { return false; }
+        }
+      }
+      var key;
+      for (key in value) {
+        if (!Object.prototype.hasOwnProperty.call(value, key)) { continue; }
+        if (Object.prototype.hasOwnProperty.call(keys, key)) {
+          if (!validAgainst(keys[key], value[key])) { return false; }
+        } else if (schema.additionalProperties === false) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  function toolListResult() {
+    var listed = [];
+    var i;
+    for (i = 0; i < toolOrder.length; i++) {
+      var name = toolOrder[i];
+      var entry = tools[name];
+      var config = entry.config;
+      var item = { name: name, inputSchema: entry.inputSchema };
+      if (config.title !== undefined) { item.title = config.title; }
+      if (config.description !== undefined) { item.description = config.description; }
+      if (config.outputSchema !== undefined) { item.outputSchema = config.outputSchema; }
+      if (config.annotations !== undefined) { item.annotations = config.annotations; }
+      if (config._meta !== undefined) { item._meta = config._meta; }
+      listed.push(item);
+    }
+    return { tools: listed };
+  }
+
+  function normalizeToolResult(result) {
+    if (!result || typeof result !== "object") {
+      return { isError: true, content: [{ type: "text", text: "Tool returned an invalid result." }] };
+    }
+    var out = { content: Array.isArray(result.content) ? result.content : [] };
+    if (result.structuredContent !== undefined) { out.structuredContent = result.structuredContent; }
+    if (result.isError !== undefined) { out.isError = result.isError; }
+    if (result._meta !== undefined) { out._meta = result._meta; }
+    return out;
+  }
+
+  function answerToolRequest(message) {
+    if (message.method === "tools/list") {
+      post({ jsonrpc: "2.0", id: message.id, result: toolListResult() });
+      return;
+    }
+    var params = message.params || {};
+    var name = params.name;
+    var entry = typeof name === "string" && Object.prototype.hasOwnProperty.call(tools, name) ? tools[name] : null;
+    if (!entry) {
+      post({
+        jsonrpc: "2.0",
+        id: message.id,
+        error: { code: -32602, message: "Unknown tool: " + String(name) }
+      });
+      return;
+    }
+    var args = params.arguments === undefined ? {} : params.arguments;
+    if (!validAgainst(entry.inputSchema, args)) {
+      post({
+        jsonrpc: "2.0",
+        id: message.id,
+        error: { code: -32602, message: "Invalid arguments for tool " + name + "." }
+      });
+      return;
+    }
+    var id = message.id;
+    Promise.resolve().then(function () {
+      return entry.handler(args);
+    }).then(function (result) {
+      post({ jsonrpc: "2.0", id: id, result: normalizeToolResult(result) });
+    }, function (e) {
+      if (window.console && window.console.error) { window.console.error("ag2ui tool handler failed", e); }
+      post({
+        jsonrpc: "2.0",
+        id: id,
+        result: { isError: true, content: [{ type: "text", text: "Tool failed." }] }
+      });
+    });
+  }
+
+  function registerTool(name, config, handler) {
+    if (!VIEW_TOOLS) {
+      throw new Error("ag2ui.registerTool: this view did not opt in; pass MCPApp(..., view_tools=True).");
+    }
+    if (toolsFrozen) {
+      throw new Error("ag2ui.registerTool: tools are frozen at DOMContentLoaded; register before that.");
+    }
+    if (typeof name !== "string" || name.length === 0) {
+      throw new Error("ag2ui.registerTool: name must be a non-empty string.");
+    }
+    if (Object.prototype.hasOwnProperty.call(tools, name)) {
+      throw new Error("ag2ui.registerTool: tool '" + name + "' is already registered.");
+    }
+    if (typeof handler !== "function") {
+      throw new Error("ag2ui.registerTool: handler must be a function.");
+    }
+    if (config === undefined || config === null) { config = {}; }
+    if (typeof config !== "object") {
+      throw new Error("ag2ui.registerTool: config must be an object.");
+    }
+    tools[name] = {
+      config: config,
+      handler: handler,
+      inputSchema: config.inputSchema && typeof config.inputSchema === "object"
+        ? config.inputSchema
+        : { type: "object", properties: {} }
+    };
+    toolOrder.push(name);
+  }
+
+  function freezeTools() {
+    if (toolsFrozen) { return; }
+    toolsFrozen = true;
+    var queued = queuedToolRequests;
+    queuedToolRequests = [];
+    var i;
+    for (i = 0; i < queued.length; i++) { answerToolRequest(queued[i]); }
+    announceInitialized();
+  }
+
   function onRequest(message) {
+    if (VIEW_TOOLS && (message.method === "tools/list" || message.method === "tools/call")) {
+      if (!toolsFrozen) { queuedToolRequests.push(message); return; }
+      answerToolRequest(message);
+      return;
+    }
     // Teardown is answered so the host may proceed; ping because a health check
     // this view refused would read as a view that had stopped responding.
     if (message.method === "ui/resource-teardown" || message.method === "ping") {
@@ -853,15 +1060,24 @@ _RUNTIME_TEMPLATE = """<script>
     },
     onHostContextChanged: function (fn) { return subscribe(subscribers.hostContextChanged, fn); },
     onCancelled: function (fn) { return subscribe(subscribers.cancelled, fn); },
+    registerTool: registerTool,
     reportSize: reportSize
   };
+
+  if (VIEW_TOOLS) {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", freezeTools);
+    } else {
+      freezeTools();
+    }
+  }
 
   request("ui/initialize", {
     appInfo: __AG2_APP_INFO__,
     // Every display mode, because a document that reports its own size lays
     // out in any of them. Declaring none is not the safe default it looks
     // like: a host may decline a mode the view never claimed.
-    appCapabilities: { availableDisplayModes: ["inline", "fullscreen", "pip"] },
+    appCapabilities: __AG2_APP_CAPABILITIES__,
     protocolVersion: __AG2_PROTOCOL_VERSION__
   }).then(function (result) {
     host.protocolVersion = result.protocolVersion || null;
@@ -869,7 +1085,7 @@ _RUNTIME_TEMPLATE = """<script>
     host.capabilities = result.hostCapabilities || {};
     host.context = result.hostContext || {};
     negotiated = true;
-    notify("ui/notifications/initialized", {});
+    announceInitialized();
     watchSize();
     settle.resolve(host);
   }, settle.reject);

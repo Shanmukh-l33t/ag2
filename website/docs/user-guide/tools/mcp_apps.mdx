@@ -258,6 +258,7 @@ await ag2ui.requestDisplayMode("fullscreen");
 await ag2ui.downloadFile(contents);
 await ag2ui.sampling({ messages: [...] });
 ag2ui.log("info", "rendered");
+ag2ui.registerTool(name, config, handler); // a view-defined tool; requires view_tools=True
 ag2ui.reportSize();                      // force a size report; it is automatic otherwise
 
 ag2ui.host.capabilities;     // what the host advertised
@@ -327,6 +328,62 @@ async def add_to_cart(item_id: str) -> CartLine:
 Omit it and no `visibility` is advertised at all, leaving the host to its own default. It is a hint about where to *surface* a tool, not an authorization boundary: the tool is served and dispatched exactly like any other, so anything that must not be called by the model has to refuse in the handler.
 
 `examples/mcp/server_apps.py` is a runnable version of this shop, with a button that calls `add_to_cart`.
+
+### Tools defined in the view
+
+`ag2ui.callTool` is view -> host -> server. The reverse direction is for tools that belong to the document itself, whose state lives in the iframe. Opt in with `view_tools=True`, which adds `tools: {}` to `appCapabilities` in `ui/initialize` and defines `ag2ui.registerTool(name, config, handler)`:
+
+```python linenums="1"
+reader = MCPApp("ui://reader/posts", READER_HTML, view_tools=True)
+```
+
+```javascript linenums="1"
+ag2ui.registerTool("select_post", {
+  description: "Select a loaded post in this reader",
+  inputSchema: {
+    type: "object",
+    properties: { id: { type: "integer", minimum: 1 } },
+    required: ["id"],
+    additionalProperties: false,
+  },
+}, async ({ id }) => {
+  if (!posts.has(id)) {
+    return { isError: true, content: [{ type: "text", text: "Post not loaded" }] };
+  }
+  selectPost(id);
+  return { content: [{ type: "text", text: `Selected ${id}` }], structuredContent: { id } };
+});
+```
+
+**Registration lifecycle.** Registrations are local to one view and static for its lifetime. Call `registerTool` while the document is parsing (an inline classic script, or a module script before awaiting `ag2ui.ready`). At `DOMContentLoaded` the runtime freezes the registry, sends `ui/notifications/initialized` and answers `tools/list` and `tools/call`; a request that arrives before the freeze is held until then, so the host's first `tools/list` cannot race the document's scripts. Calling `registerTool` after the freeze throws. The tools are not published on the Python MCP server, and none is exposed to the model automatically.
+
+The runtime validates arguments against the JSON Schema subset it supports: `type`, `enum`, `required`, `properties`, `additionalProperties: false`, `items`, `minimum`, `maximum`, `minLength` and `maxLength`. Async handlers are awaited and responses correlate by JSON-RPC id. Unknown tools and invalid arguments fail with `-32602` and a generic message; a handler that throws returns `{ isError: true, content: [{ type: "text", text: "Tool failed." }] }` without exception details. The view remains usable after a failed call.
+
+#### Exposing an allowlisted view tool as an AG-UI client tool
+
+The host opts in separately. Read the view's tools after it initializes, include only the allowlisted ones in the AG-UI run's `tools`, and dispatch a pending client tool call back to the bridge. They stay available for the lifetime of that view only:
+
+```javascript linenums="1"
+// Host side: official AppBridge plus an AG-UI run payload.
+const bridge = new AppBridge(client, { name: "host", version: "1" }, { serverTools: {} });
+await bridge.connect(transport);
+await new Promise((resolve) => bridge.addEventListener("initialized", resolve));
+
+const ALLOWED = new Set(["select_post"]);
+const viewTools = (await bridge.listTools()).tools
+  .filter((tool) => ALLOWED.has(tool.name));
+
+// Send viewTools in the next RunAgentInput as `tools`. When the run pauses on
+// a client tool call, answer it on the next run's tool message:
+async function dispatchClientToolCall(call) {
+  if (!ALLOWED.has(call.name)) {
+    return { isError: true, content: [{ type: "text", text: "Tool not allowed." }] };
+  }
+  return bridge.callTool({ name: call.name, arguments: call.arguments ?? {} });
+}
+```
+
+`AppBridge.listTools()` and `AppBridge.callTool()` reach only the view bound to that bridge, so removing the view removes its tools. AG2's AG-UI server accepts those names in `RunAgentInput.tools` as client tools (see [Frontend tools](/docs/user-guide/ag-ui/backend-deepdive#frontend-tools-ui-driven-actions)).
 
 ## Using the upstream `App` SDK instead
 
